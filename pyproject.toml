@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf-book-tool"
+dynamic = ["version"]
+description = "扫描版 PDF 黑白优化与目录书签整理器"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "PySide6",
+    "PyMuPDF",
+    "beautifulsoup4",
+    "Pillow",
+    "httpx",
+    "pydantic>=2",
+    # Windows DPAPI secret storage.
+    "pywin32; sys_platform == 'win32'",
+    # Bundled helper scripts import these inside the app process: pdf_toc_qwen.py
+    # needs `openai` and `requests`; both work on either platform.
+    "openai",
+    "requests",
+    # httpx 只有在装了 socksio 时才能走 SOCKS 代理；本机（Windows）常见
+    # ALL_PROXY=socks5://127.0.0.1:7890（Clash），缺了它会直接报
+    # “Using SOCKS proxy, but the 'socksio' package is not installed”。
+    "socksio",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.gui-scripts]
+pdf-book-tool = "pdf_book_tool.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "pdf_book_tool.__version__"}
+
+[tool.setuptools.package-data]
+pdf_book_tool = ["assets/*.ico", "assets/*.png", "assets/*.icns", "tools/*.py", "tools/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

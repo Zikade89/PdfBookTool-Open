@@ -1,0 +1,155 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach installers to (e.g. v0.1.65)"
+        required: true
+        default: "v0.1.65"
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies & run tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" pyinstaller
+          python -m pytest -q
+      - name: Build Windows app bundle with PyInstaller
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean PdfBookTool.spec
+          Copy-Item -Force docs\使用说明书.md dist\PdfBookTool\使用说明书.md
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.resolve-version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc `
+            "/DAppVersion=$ver" `
+            "/DSourceDir=$((Resolve-Path dist\PdfBookTool).Path)" `
+            "/DOutputDir=$((Resolve-Path release).Path)" `
+            "/DOutputBaseFilename=PdfBookTool-$ver-win64-Setup" `
+            "packaging\PdfBookTool_windows.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path dist\PdfBookTool -DestinationPath "release\PdfBookTool-$ver-win64.zip" -Force
+          Get-ChildItem release | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: release/*
+
+  build-macos:
+    needs: resolve-version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build macOS .app and .dmg
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          APP_NAME="PDF 扫描书整理器"
+          APP_BUNDLE="dist/${APP_NAME}.app"
+          ICON="src/pdf_book_tool/assets/app.icns"
+
+          echo "== 1/4 安装依赖并运行 macOS 与核心测试 =="
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r packaging/requirements-macos.txt -e .
+          python3 -m pytest -q
+
+          echo "== 2/4 PyInstaller 打包 =="
+          rm -rf build dist
+          python3 -m PyInstaller packaging/PdfBookTool_macos.spec \
+            --noconfirm --distpath dist --workpath build
+          cmp "${ICON}" "${APP_BUNDLE}/Contents/Resources/app.icns"
+
+          echo "== 3/4 签名并验证 =="
+          STAGING_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pdfbooktool-macos.XXXXXX")"
+          trap 'rm -rf "${STAGING_ROOT}"' EXIT
+          STAGED_APP="${STAGING_ROOT}/${APP_NAME}.app"
+          ditto --noextattr --norsrc "${APP_BUNDLE}" "${STAGED_APP}"
+          codesign --force --deep --sign - "${STAGED_APP}"
+          codesign --verify --deep --strict "${STAGED_APP}"
+          cmp "${ICON}" "${STAGED_APP}/Contents/Resources/app.icns"
+
+          echo "== 4/4 生成并验证 dmg =="
+          VER="${{ needs.resolve-version.outputs.version }}"
+          mkdir -p release
+          DMG="release/PdfBookTool-${VER}-macos-arm64.dmg"
+          hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGED_APP}" \
+            -ov -format UDZO "${DMG}"
+          hdiutil verify "${DMG}"
+          ls -lh release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: release/*.dmg
+
+  publish-release:
+    needs: [resolve-version, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Upload installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+        shell: bash
+        run: |
+          shopt -s globstar nullglob
+          FILES=(artifacts/**/*.exe artifacts/**/*.dmg artifacts/**/*.zip)
+          echo "Uploading assets: ${FILES[*]}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" --title "$TAG" --generate-notes
+          fi
