@@ -81,7 +81,7 @@ jobs:
 
   build-macos:
     needs: resolve-version
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -133,6 +133,7 @@ jobs:
 
   publish-release:
     needs: [resolve-version, build-windows, build-macos]
+    if: always() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
